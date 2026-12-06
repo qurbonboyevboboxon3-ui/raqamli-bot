@@ -1,10 +1,11 @@
-import os, asyncio, logging
+import os, asyncio, logging, aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
 import yt_dlp
 from google import genai
+from google.genai import types as gtypes
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_KEY = os.getenv("GEMINI_KEY")
@@ -135,6 +136,21 @@ async def full_song(call: types.CallbackQuery):
     await call.answer("Qidirilmoqda...")
     await search_music(call.message, call.data.split("fs_")[1])
 
+async def fallback_download(url: str, vpath: str) -> bool:
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post("https://cobalt.tools", json={"url": url}, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=20) as r:
+                data = await r.json()
+                dl_url = data.get("url")
+                if dl_url:
+                    async with s.get(dl_url, timeout=30) as vr:
+                        with open(vpath, "wb") as f:
+                            f.write(await vr.read())
+                    return os.path.exists(vpath) and os.path.getsize(vpath) > 1000
+    except Exception:
+        pass
+    return False
+
 @dp.message(F.text.startswith("http"))
 async def handle_url(msg: types.Message):
     if not await is_subscribed(msg.from_user.id):
@@ -143,15 +159,22 @@ async def handle_url(msg: types.Message):
     w = await msg.answer("Media yuklanmoqda...")
     uid = msg.from_user.id
     vf, af = f"v_{uid}.mp4", f"a_{uid}.mp3"
+    url = msg.text.strip()
+    tname = "music"
     try:
-        opts = {"format": "best[ext=mp4]/best", "outtmpl": vf, "quiet": True, "max_filesize": 45000000}
-        info = await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(opts).extract_info(msg.text.strip(), download=True))
-        tname = (info.get("track") or info.get("title") or "music")[:30]
+        try:
+            opts = {"format": "best[ext=mp4]/best", "outtmpl": vf, "quiet": True, "max_filesize": 45000000}
+            info = await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(opts).extract_info(url, download=True))
+            tname = (info.get("track") or info.get("title") or "music")[:30]
+        except Exception:
+            await fallback_download(url, vf)
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="To'liq original musiqani topish", callback_data=f"fs_{tname}")]])
         if os.path.exists(vf):
             await msg.answer_video(FSInputFile(vf), caption="Raqamli Kapital media xizmati.", reply_markup=kb)
             os.system(f"ffmpeg -i {vf} -vn -ab 192k -ar 44100 -y {af} -loglevel quiet")
             if os.path.exists(af): await msg.answer_audio(FSInputFile(af), title=tname)
+        else:
+            await msg.answer("Ushbu havoladan yuklab bo'lmadi. Profil yopiq emasligini tekshiring.")
     except Exception:
         await msg.answer("Havoladan yuklab bo'lmadi.")
     finally:
@@ -167,8 +190,14 @@ async def handle_img(msg: types.Message):
     try:
         f = await bot.get_file(msg.photo[-1].file_id)
         await bot.download_file(f.file_path, pp)
-        up = await asyncio.to_thread(ai_client.files.upload, file=pp)
-        res = await asyncio.to_thread(ai_client.models.generate_content, model="gemini-2.5-flash", contents=["Rasmni o'zbek tilida jiddiy va emodzilarsiz tahlil qil.", up])
+        with open(pp, "rb") as img_f:
+            img_bytes = img_f.read()
+        prompt = msg.caption or "Rasmni o'zbek tilida jiddiy, aniq va emodzilarsiz tahlil qil."
+        res = await asyncio.to_thread(
+            ai_client.models.generate_content,
+            model="gemini-2.5-flash",
+            contents=[prompt, gtypes.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")]
+        )
         await msg.answer(res.text)
     except Exception:
         await msg.answer("Rasmni tahlil qilib bo'lmadi.")
@@ -184,8 +213,13 @@ async def handle_voice(msg: types.Message):
     try:
         f = await bot.get_file(msg.voice.file_id)
         await bot.download_file(f.file_path, vp)
-        up = await asyncio.to_thread(ai_client.files.upload, file=vp)
-        res = await asyncio.to_thread(ai_client.models.generate_content, model="gemini-2.5-flash", contents=["Ovozli xabarga o'zbek tilida jiddiy va emodzilarsiz javob ber.", up])
+        with open(vp, "rb") as aud_f:
+            aud_bytes = aud_f.read()
+        res = await asyncio.to_thread(
+            ai_client.models.generate_content,
+            model="gemini-2.5-flash",
+            contents=["Ovozli xabarga o'zbek tilida jiddiy, aniq va emodzilarsiz javob ber.", gtypes.Part.from_bytes(data=aud_bytes, mime_type="audio/ogg")]
+        )
         await msg.answer(res.text)
     except Exception:
         await msg.answer("Ovozli xabarni qayta ishlab bo'lmadi.")
@@ -234,4 +268,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-        
+    

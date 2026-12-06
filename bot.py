@@ -223,7 +223,7 @@ async def web_srv():
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="OK"))
     r = web.AppRunner(app)
-            await r.setup()
+    await r.setup()
     await web.TCPSite(r, "0.0.0.0", int(os.environ.get("PORT", 10000))).start()
 
 async def main():

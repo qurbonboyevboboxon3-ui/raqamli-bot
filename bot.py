@@ -1,271 +1,218 @@
-import os, asyncio, logging, aiohttp
+import os
+import asyncio
+import logging
+import uuid
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import CommandStart, Command, CommandObject
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
-import yt_dlp
+from aiogram.filters import CommandStart
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
 from google import genai
-from google.genai import types as gtypes
+import yt_dlp
+from shazamio import Shazam
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-GEMINI_KEY = os.getenv("GEMINI_KEY")
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@ma_xalla")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
+logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-ai_client = genai.Client(api_key=GEMINI_KEY)
 
-user_mode, users_db, referrals, search_cache = {}, set(), {}, {}
-admin_id = None
+ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-main_menu = ReplyKeyboardMarkup(keyboard=[
-    [KeyboardButton(text="Video yuklash"), KeyboardButton(text="Musiqa qidirish")],
-    [KeyboardButton(text="AI yordamchi"), KeyboardButton(text="Shaxsiy kabinet")],
-    [KeyboardButton(text="Do'stlarni taklif qilish")]
-], resize_keyboard=True)
-
-async def is_subscribed(uid: int) -> bool:
-    try:
-        m = await bot.get_chat_member(CHANNEL_ID, uid)
-        return m.status in ["member", "administrator", "creator"]
-    except Exception:
-        return True
-
-def sub_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Kanalga obuna bo'lish", url=f"https://t.me{CHANNEL_ID.lstrip('@')}")],
-        [InlineKeyboardButton(text="Obunani tekshirish", callback_data="check_sub")]
-    ])
+DOWNLOAD_DIR = "downloads"
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 @dp.message(CommandStart())
-async def start_cmd(msg: types.Message, command: CommandObject):
-    global admin_id
-    uid = msg.from_user.id
-    if uid not in users_db and command.args and command.args.isdigit():
-        ref = int(command.args)
-        if ref != uid: referrals[ref] = referrals.get(ref, 0) + 1
-    users_db.add(uid)
-    if admin_id is None: admin_id = uid
-    user_mode[uid] = "ai"
-    if not await is_subscribed(uid):
-        await msg.answer("Xizmatdan foydalanish uchun avval Raqamli Kapital kanaliga obuna bo'ling.", reply_markup=sub_kb())
-        return
-    await msg.answer("Raqamli Kapital tizimiga xush kelibsiz. Video havolasini yuboring, musiqa nomini yozing yoki AI yordamchidan foydalaning.", reply_markup=main_menu)
+async def cmd_start(message: types.Message):
+    bot_info = await bot.get_me()
+    text = (
+        f"👋 Assalomu alaykum, <b>{message.from_user.first_name}</b>!\n\n"
+        f"Men <b>@{bot_info.username}</b> — aqlli media va AI yordamchiman.\n\n"
+        "🚀 <b>Nimalar qila olaman?</b>\n"
+        "📥 <b>Video yuklash:</b> Instagram, TikTok, YouTube Shorts havolasini yuboring — suv belgisiz yuklab beraman.\n"
+        "🎵 <b>Musiqa topish:</b> Yuklangan videodan ham <i>qisqa</i>, ham <i>to'liq</i> musiqani topib beraman.\n"
+        "🔎 <b>Qo'shiq qidirish:</b> Qo'shiq nomi yoki ijrochisini yozing (masalan: <code>Musiqa: Konsta - Odamlar nima deydi</code>).\n"
+        "🤖 <b>AI Suhbatdosh:</b> Istalgan savolingizni yozing — aqlli javob beraman!"
+    )
+    await message.answer(text, parse_mode="HTML")
 
-@dp.message(Command("admin"))
-async def admin_cmd(msg: types.Message):
-    if msg.from_user.id == admin_id:
-        user_mode[msg.from_user.id] = "broadcast"
-        await msg.answer(f"Foydalanuvchilar soni: {len(users_db)}. Barchaga xabar yuborish uchun matn yozing:")
+@dp.message(F.text.regexp(r'(https?://\S+)'))
+async def handle_video_link(message: types.Message):
+    url = message.text.strip()
+    status_msg = await message.answer("⏳ <b>Video yuklanmoqda, biroz kuting...</b>", parse_mode="HTML")
+    
+    file_id = str(uuid.uuid4())[:8]
+    video_path = os.path.join(DOWNLOAD_DIR, f"{file_id}.mp4")
 
-@dp.callback_query(F.data == "check_sub")
-async def check_sub_cb(call: types.CallbackQuery):
-    if await is_subscribed(call.from_user.id):
-        await call.message.delete()
-        await call.message.answer("Obuna tasdiqlandi. Barcha xizmatlar ochildi.", reply_markup=main_menu)
-    else:
-        await call.answer("Siz hali kanalga obuna bo'lmadingiz.", show_alert=True)
+    ydl_opts = {
+        'format': 'best[ext=mp4]/best',
+        'outtmpl': video_path,
+        'quiet': True,
+        'no_warnings': True,
+        'max_filesize': 50 * 1024 * 1024,
+    }
 
-@dp.message(F.text == "Video yuklash")
-async def btn_video(msg: types.Message):
-    user_mode[msg.from_user.id] = "video"
-    await msg.answer("Instagram, TikTok, YouTube yoki Pinterest havolasini yuboring.")
-
-@dp.message(F.text == "Musiqa qidirish")
-async def btn_music(msg: types.Message):
-    user_mode[msg.from_user.id] = "music"
-    await msg.answer("Istalgan qo'shiq yoki ijrochi nomini yozing (jahon, turk, arab, o'zbek musiqalari).")
-
-@dp.message(F.text == "AI yordamchi")
-async def btn_ai(msg: types.Message):
-    user_mode[msg.from_user.id] = "ai"
-    await msg.answer("Savolingizni yozing, rasm yoki ovozli xabar yuboring.")
-
-@dp.message(F.text == "Shaxsiy kabinet")
-async def btn_prof(msg: types.Message):
-    uid = msg.from_user.id
-    await msg.answer(f"ID: {uid}\nTaklif qilingan do'stlar: {referrals.get(uid, 0)} nafar\nTarif: Cheksiz bepul")
-
-@dp.message(F.text == "Do'stlarni taklif qilish")
-async def btn_ref(msg: types.Message):
-    me = await bot.get_me()
-    await msg.answer(f"Shaxsiy taklif havolangiz:\nhttps://t.me{me.username}?start={msg.from_user.id}")
-
-async def search_music(msg: types.Message, query: str):
-    w = await msg.answer("Musiqa qidirilmoqda...")
     try:
-        opts = {"quiet": True, "extract_flat": True, "default_search": "ytsearch5"}
-        info = await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(opts).extract_info(query, download=False))
-        entries = info.get("entries", [])[:5]
-        if not entries:
-            await msg.answer("Hech narsa topilmadi.")
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(ydl_opts).download([url]))
+
+        if not os.path.exists(video_path):
+            await status_msg.edit_text("❌ Videoni yuklab bo'lmadi. Havola yopiq profilga tegishli yoki hajmi 50MB dan katta.")
             return
-        btns = []
-        for i, item in enumerate(entries):
-            vid = item.get("id")
-            title = (item.get("title") or "Musiqa")[:40]
-            search_cache[vid] = title
-            btns.append([InlineKeyboardButton(text=f"{i+1}. {title}", callback_data=f"dl_{vid}")])
-        await msg.answer("Yuklab olish uchun tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
-    except Exception:
-        await msg.answer("Qidiruvda xatolik yuz berdi.")
-    finally:
-        await w.delete()
 
-@dp.callback_query(F.data.startswith("dl_"))
-async def dl_music(call: types.CallbackQuery):
-    vid = call.data.split("dl_")[1]
-    title = search_cache.get(vid, "Musiqa")
-    await call.answer("Yuklanmoqda...")
-    w = await call.message.answer("Original MP3 tayyorlanmoqda...")
-    mp3 = f"t_{call.from_user.id}.mp3"
-    try:
-        opts = {"format": "bestaudio/best", "outtmpl": f"t_{call.from_user.id}.%(ext)s", "quiet": True,
-                "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]}
-        await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(opts).download([f"https://youtube.com{vid}"]))
-        if os.path.exists(mp3):
-            await call.message.answer_audio(FSInputFile(mp3), title=title)
-    except Exception:
-        await call.message.answer("Yuklab bo'lmadi.")
-    finally:
-        await w.delete()
-        if os.path.exists(mp3): os.remove(mp3)
+        bot_info = await bot.get_me()
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎵 Videodagi musiqa (Qisqa)", callback_data=f"short_{file_id}"),
+                InlineKeyboardButton(text="🎧 To'liq musiqani topish", callback_data=f"full_{file_id}")
+            ]
+        ])
 
-@dp.callback_query(F.data.startswith("fs_"))
-async def full_song(call: types.CallbackQuery):
-    await call.answer("Qidirilmoqda...")
-    await search_music(call.message, call.data.split("fs_")[1])
+        video_file = FSInputFile(video_path)
+        await message.answer_video(
+            video=video_file,
+            caption=f"📥 @{bot_info.username} orqali yuklandi",
+            reply_markup=keyboard
+        )
+        await status_msg.delete()
 
-async def fallback_download(url: str, vpath: str) -> bool:
-    try:
-        async with aiohttp.ClientSession() as s:
-            async with s.post("https://cobalt.tools", json={"url": url}, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=20) as r:
-                data = await r.json()
-                dl_url = data.get("url")
-                if dl_url:
-                    async with s.get(dl_url, timeout=30) as vr:
-                        with open(vpath, "wb") as f:
-                            f.write(await vr.read())
-                    return os.path.exists(vpath) and os.path.getsize(vpath) > 1000
-    except Exception:
-        pass
-    return False
+    except Exception as e:
+        logging.error(f"Video yuklashda xato: {e}")
+        await status_msg.edit_text("❌ Xatolik yuz berdi. Boshqa havola yuborib ko'ring.")
 
-@dp.message(F.text.startswith("http"))
-async def handle_url(msg: types.Message):
-    if not await is_subscribed(msg.from_user.id):
-        await msg.answer("Avval kanalga obuna bo'ling.", reply_markup=sub_kb())
+@dp.callback_query(F.data.startswith(("short_", "full_")))
+async def handle_music_extract(callback: types.CallbackQuery):
+    action, file_id = callback.data.split("_", 1)
+    video_path = os.path.join(DOWNLOAD_DIR, f"{file_id}.mp4")
+    short_audio_path = os.path.join(DOWNLOAD_DIR, f"{file_id}_short.mp3")
+
+    if not os.path.exists(video_path):
+        await callback.answer("⚠️ Kechirasiz, bu video server xotirasidan o'chirilgan. Havolani qayta yuboring.", show_alert=True)
         return
-    w = await msg.answer("Media yuklanmoqda...")
-    uid = msg.from_user.id
-    vf, af = f"v_{uid}.mp4", f"a_{uid}.mp3"
-    url = msg.text.strip()
-    tname = "music"
+
+    await callback.answer("⏳ Musiqa tayyorlanmoqda...")
+    wait_msg = await callback.message.answer("🎵 <b>Musiqa ajratilmoqda...</b>", parse_mode="HTML")
+
     try:
-        try:
-            opts = {"format": "best[ext=mp4]/best", "outtmpl": vf, "quiet": True, "max_filesize": 45000000}
-            info = await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(opts).extract_info(url, download=True))
-            tname = (info.get("track") or info.get("title") or "music")[:30]
-        except Exception:
-            await fallback_download(url, vf)
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="To'liq original musiqani topish", callback_data=f"fs_{tname}")]])
-        if os.path.exists(vf):
-            await msg.answer_video(FSInputFile(vf), caption="Raqamli Kapital media xizmati.", reply_markup=kb)
-            os.system(f"ffmpeg -i {vf} -vn -ab 192k -ar 44100 -y {af} -loglevel quiet")
-            if os.path.exists(af): await msg.answer_audio(FSInputFile(af), title=tname)
+        if not os.path.exists(short_audio_path):
+            process = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-i", video_path, "-vn", "-ab", "192k", "-ar", "44100", "-y", short_audio_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL
+            )
+            await process.communicate()
+
+        bot_info = await bot.get_me()
+
+        if action == "short":
+            audio_file = FSInputFile(short_audio_path, filename="Videodagi_musiqa.mp3")
+            await callback.message.answer_audio(
+                audio=audio_file,
+                caption=f"🎵 Videodagi asl musiqa | @{bot_info.username}"
+            )
+            await wait_msg.delete()
+
+        elif action == "full":
+            await wait_msg.edit_text("🔍 <b>Shazam orqali qo'shiq nomi aniqlanmoqda...</b>", parse_mode="HTML")
+            shazam = Shazam()
+            out = await shazam.recognize(short_audio_path)
+
+            if not out or 'track' not in out:
+                await wait_msg.edit_text("😔 Kechirasiz, Shazam bu videodagi musiqani aniqlay olmadi.")
+                return
+
+            title = out['track']['title']
+            subtitle = out['track']['subtitle']
+            full_query = f"{subtitle} - {title}"
+
+            await wait_msg.edit_text(f"✅ Topildi: <b>{full_query}</b>\n⬇️ To'liq varianti yuklanmoqda...", parse_mode="HTML")
+            await download_and_send_full_music(callback.message, full_query, file_id, wait_msg)
+
+    except Exception as e:
+        logging.error(f"Musiqa ajratishda xato: {e}")
+        await wait_msg.edit_text("❌ Musiqani ajratishda xatolik yuz berdi.")
+
+async def download_and_send_full_music(message: types.Message, query: str, file_id: str, wait_msg: types.Message):
+    full_audio_template = os.path.join(DOWNLOAD_DIR, f"{file_id}_full.%(ext)s")
+    final_mp3_path = os.path.join(DOWNLOAD_DIR, f"{file_id}_full.mp3")
+
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'default_search': 'ytsearch1',
+        'outtmpl': full_audio_template,
+        'noplaylist': True,
+        'quiet': True,
+        'postprocessors': [{
+            'key': 'FFmpegExtractAudio',
+            'preferredcodec': 'mp3',
+            'preferredquality': '192',
+        }],
+    }
+
+    try:
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(ydl_opts).download([query]))
+
+        if os.path.exists(final_mp3_path):
+            bot_info = await bot.get_me()
+            audio_file = FSInputFile(final_mp3_path, filename=f"{query}.mp3")
+            await message.answer_audio(
+                audio=audio_file,
+                title=query,
+                caption=f"🎧 To'liq musiqa | @{bot_info.username}"
+            )
+            await wait_msg.delete()
+            os.remove(final_mp3_path)
         else:
-            await msg.answer("Ushbu havoladan yuklab bo'lmadi. Profil yopiq emasligini tekshiring.")
-    except Exception:
-        await msg.answer("Havoladan yuklab bo'lmadi.")
-    finally:
-        await w.delete()
-        for f in [vf, af]:
-            if os.path.exists(f): os.remove(f)
-
-@dp.message(F.photo)
-async def handle_img(msg: types.Message):
-    if not await is_subscribed(msg.from_user.id): return
-    w = await msg.answer("Rasm tahlil qilinmoqda...")
-    pp = f"i_{msg.from_user.id}.jpg"
-    try:
-        f = await bot.get_file(msg.photo[-1].file_id)
-        await bot.download_file(f.file_path, pp)
-        with open(pp, "rb") as img_f:
-            img_bytes = img_f.read()
-        prompt = msg.caption or "Rasmni o'zbek tilida jiddiy, aniq va emodzilarsiz tahlil qil."
-        res = await asyncio.to_thread(
-            ai_client.models.generate_content,
-            model="gemini-2.5-flash",
-            contents=[prompt, gtypes.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")]
-        )
-        await msg.answer(res.text)
-    except Exception:
-        await msg.answer("Rasmni tahlil qilib bo'lmadi.")
-    finally:
-        await w.delete()
-        if os.path.exists(pp): os.remove(pp)
-
-@dp.message(F.voice)
-async def handle_voice(msg: types.Message):
-    if not await is_subscribed(msg.from_user.id): return
-    w = await msg.answer("Ovoz tahlil qilinmoqda...")
-    vp = f"o_{msg.from_user.id}.ogg"
-    try:
-        f = await bot.get_file(msg.voice.file_id)
-        await bot.download_file(f.file_path, vp)
-        with open(vp, "rb") as aud_f:
-            aud_bytes = aud_f.read()
-        res = await asyncio.to_thread(
-            ai_client.models.generate_content,
-            model="gemini-2.5-flash",
-            contents=["Ovozli xabarga o'zbek tilida jiddiy, aniq va emodzilarsiz javob ber.", gtypes.Part.from_bytes(data=aud_bytes, mime_type="audio/ogg")]
-        )
-        await msg.answer(res.text)
-    except Exception:
-        await msg.answer("Ovozli xabarni qayta ishlab bo'lmadi.")
-    finally:
-        await w.delete()
-        if os.path.exists(vp): os.remove(vp)
+            await wait_msg.edit_text("❌ Qo'shiqning to'liq faylini yuklab bo'lmadi.")
+    except Exception as e:
+        logging.error(f"To'liq musiqa yuklashda xato: {e}")
+        await wait_msg.edit_text("❌ Qo'shiqni yuklashda xatolik yuz berdi.")
 
 @dp.message(F.text)
-async def handle_txt(msg: types.Message):
-    uid = msg.from_user.id
-    users_db.add(uid)
-    if uid == admin_id and user_mode.get(uid) == "broadcast":
-        user_mode[uid] = "ai"
-        for u in list(users_db):
-            try: await bot.send_message(u, msg.text)
-            except Exception: pass
-        await msg.answer("Xabar yuborildi.")
-        return
-    if not await is_subscribed(uid):
-        await msg.answer("Avval kanalga obuna bo'ling.", reply_markup=sub_kb())
-        return
-    if user_mode.get(uid) == "music":
-        await search_music(msg, msg.text.strip())
-        return
-    w = await msg.answer("So'rov qayta ishlanmoqda...")
-    try:
-        res = await asyncio.to_thread(ai_client.models.generate_content, model="gemini-2.5-flash", contents=f"O'zbek tilida jiddiy, aniq va emodzilarsiz javob ber: {msg.text}")
-        await msg.answer(res.text)
-    except Exception:
-        await msg.answer("Javob berishda xatolik yuz berdi.")
-    finally:
-        await w.delete()
+async def handle_text_and_ai(message: types.Message):
+    text = message.text.strip()
 
-async def web_srv():
+    if text.lower().startswith(("musiqa:", "qo'shiq:", "music:")):
+        query = text.split(":", 1)[1].strip()
+        if not query:
+            await message.answer("✍️ Qo'shiq nomini yozing. Masalan: <code>Musiqa: Konsta - Havo</code>", parse_mode="HTML")
+            return
+        wait_msg = await message.answer(f"🔍 <b>{query}</b> qidirilmoqda...", parse_mode="HTML")
+        await download_and_send_full_music(message, query, str(uuid.uuid4())[:8], wait_msg)
+        return
+
+    if not ai_client:
+        await message.answer("⚠️ AI rejimi hozircha sozlanmagan (GEMINI_API_KEY kiritilmagan).")
+        return
+
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    try:
+        response = ai_client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=f"Foydalanuvchiga o'zbek tilida, samimiy, qisqa va aniq javob ber:\n\n{text}"
+        )
+        await message.answer(response.text)
+    except Exception as e:
+        logging.error(f"Gemini AI xatosi: {e}")
+        await message.answer("😔 Hozir AI javob bera olmayapti, birozdan keyin qayta urinib ko'ring.")
+
+async def health_check(request):
+    return web.Response(text="Bot 100% ishlayapti!")
+
+async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", lambda r: web.Response(text="OK"))
-    r = web.AppRunner(app)
-    await r.setup()
-    await web.TCPSite(r, "0.0.0.0", int(os.environ.get("PORT", 10000))).start()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
 
 async def main():
-    logging.basicConfig(level=logging.INFO)
-    await web_srv()
+    await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
-if __name__ == "__main__":
+if name == "main":
     asyncio.run(main())
-    
